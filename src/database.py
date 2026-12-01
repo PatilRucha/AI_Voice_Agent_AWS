@@ -21,7 +21,7 @@ class HotelRepository:
         from boto3.dynamodb.conditions import Attr
 
         self._attr = Attr
-        dynamodb = boto3.resource("dynamodb", region_name=config.region)
+        dynamodb = boto3.resource("dynamodb", region_name=config.dynamodb_region)
         self.guest_table = dynamodb.Table(config.guest_table_name)
         self.reservation_table = dynamodb.Table(config.reservation_table_name)
 

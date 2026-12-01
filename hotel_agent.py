@@ -1,6 +1,8 @@
 import asyncio
 import base64
 import json
+import os
+import sys
 import boto3
 import uuid
 import warnings
@@ -11,6 +13,13 @@ import hashlib
 import datetime
 import time
 import inspect
+
+# Resolve project root so src.name_utils is importable when hotel_agent.py
+# is run directly (python hotel_agent.py) or as a module.
+_HERE = os.path.dirname(os.path.abspath(__file__))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+from src.name_utils import normalize as _normalize_name, find_guest_by_name as _find_guest
 from aws_sdk_bedrock_runtime.client import (
     BedrockRuntimeClient,
     InvokeModelWithBidirectionalStreamOperationInput,
@@ -73,14 +82,10 @@ class ToolProcessor:
     def __init__(self):
         # ThreadPoolExecutor could be used for complex implementations
         self.tasks = {}
-        self.dynamodb = boto3.resource("dynamodb", region_name="us-east-1")
+        dynamodb_region = os.environ.get("DYNAMODB_REGION", "us-east-2")
+        self.dynamodb = boto3.resource("dynamodb", region_name=dynamodb_region)
         self.guest_table = self.dynamodb.Table("Hotel_Guests")
         self.reservation_table = self.dynamodb.Table("Hotel_Reservations")
-
-        try:
-            self.loop = asyncio.get_running_loop()
-        except RuntimeError:
-            self.loop = asyncio.get_event_loop()
 
     async def process_tool_async(self, tool_name, tool_content):
         """Process a tool call asynchronously and return the result"""
@@ -115,25 +120,16 @@ class ToolProcessor:
 
         if tool == "checkguestprofiletool":
             # Look up the guest in Hotel_Guests
-            return await self.loop.run_in_executor(
-                None,
-                self._execute_check_guest,
-                content_data
-            )
+            return await asyncio.to_thread(self._execute_check_guest, content_data)
         elif tool == "checkreservationstatustool":
             # Look up upcoming and past reservations for this guest
-            return await self.loop.run_in_executor(
-                None,
-                self._execute_check_reservation_status,
-                content_data
-            )
+            return await asyncio.to_thread(self._execute_check_reservation_status, content_data)
         elif tool == "updatereservationtool":
             # Update room type and/or special requests
-            return await self.loop.run_in_executor(
-                None,
-                self._execute_update_reservation,
-                content_data
-            )
+            return await asyncio.to_thread(self._execute_update_reservation, content_data)
+        elif tool == "addguesttool":
+            # Create a new guest record (requires explicit confirmation)
+            return await asyncio.to_thread(self._execute_add_guest, content_data)
         else:
             return {"error": f"Unsupported tool: {tool_name}"}
 
@@ -143,84 +139,101 @@ class ToolProcessor:
    
     def _execute_check_guest(self, content_data):
         """
-        Look up a guest profile in Hotel_Guests by guestName.
-        Used for identity verification and preferences.
+        Case-insensitive lookup of a guest profile in Hotel_Guests.
+        Returns the canonical stored name so downstream calls use the
+        exact DynamoDB key.
         """
         try:
-            guest_name = content_data.get("guestName")
-            if not guest_name:
+            raw_name = content_data.get("guestName")
+            if not raw_name:
                 return {"error": "guestName is required."}
 
-            response = self.guest_table.get_item(Key={'guestName': guest_name})
+            result = _find_guest(self.guest_table, raw_name)
 
-            if 'Item' not in response:
-                return {"found": False, "message": "Guest not found."}
+            if result["found"] == "ambiguous":
+                return {
+                    "found": False,
+                    "ambiguous": True,
+                    "matches": result["matches"],
+                    "message": result["message"],
+                }
 
-            item = response['Item']
+            if not result["found"]:
+                return {"found": False, "message": result["message"]}
 
+            item = result["item"]
             return {
                 "found": True,
-                "guestName": item['guestName'],
-                "dob": item.get('dob'),
-                "loyaltyTier": item.get('loyaltyTier'),
-                "phoneNumber": item.get('phoneNumber'),
-                "email": item.get('email'),
-                "preferredLanguage": item.get('preferredLanguage'),
-                "preferredBedType": item.get('preferredBedType'),
-                "preferredView": item.get('preferredView'),
-                "vipFlag": bool(item.get('vipFlag', False))
+                "canonicalName": result["canonicalName"],
+                "guestName": item["guestName"],
+                "dob": item.get("dob"),
+                "loyaltyTier": item.get("loyaltyTier"),
+                "phoneNumber": item.get("phoneNumber"),
+                "email": item.get("email"),
+                "preferredLanguage": item.get("preferredLanguage"),
+                "preferredBedType": item.get("preferredBedType"),
+                "preferredView": item.get("preferredView"),
+                "vipFlag": bool(item.get("vipFlag", False)),
             }
         except Exception as e:
             return {"error": str(e)}
 
     def _execute_check_reservation_status(self, content_data):
         """
-        Check upcoming and (optionally) past reservations in Hotel_Reservations
-        for a given guest.
+        Case-insensitive guest lookup, then scan reservations by canonical name.
         """
         try:
             from boto3.dynamodb.conditions import Attr
             import datetime as _dt
 
-            guest_name = content_data.get("guestName")
+            raw_name = content_data.get("guestName")
             include_past = content_data.get("includePastStays", False)
+            reservation_id_hint = content_data.get("reservationId")
 
-            if not guest_name:
+            if not raw_name:
                 return {"error": "guestName is required."}
+
+            # Resolve canonical name (case-insensitive).
+            lookup = _find_guest(self.guest_table, raw_name)
+            if lookup["found"] == "ambiguous":
+                return {"found": False, "ambiguous": True,
+                        "matches": lookup["matches"], "message": lookup["message"]}
+            if not lookup["found"]:
+                return {"found": False, "message": lookup["message"]}
+
+            guest_name = lookup["canonicalName"]   # exact stored key
 
             today_str = _dt.date.today().strftime('%Y-%m-%d')
 
-            # Find all reservations for this guest
             filter_expression = Attr('guestName').eq(guest_name)
             response = self.reservation_table.scan(FilterExpression=filter_expression)
             items = response.get('Items', [])
 
             if not items:
-                return {
-                    "found": False,
-                    "message": "No reservations found for this guest."
-                }
+                return {"found": False,
+                        "message": f"No reservations found for {guest_name}."}
 
-            # Separate upcoming/current vs past stays
             upcoming = []
             past = []
-
             for r in items:
                 check_out = r.get('checkOutDate', '')
                 status = r.get('status', '')
-                # Normalize Decimal -> string for balanceDue
                 if 'balanceDue' in r and isinstance(r['balanceDue'], Decimal):
                     r['balanceDue'] = str(r['balanceDue'])
-
                 if check_out >= today_str and status in ["Confirmed", "CheckedIn"]:
                     upcoming.append(r)
                 else:
                     past.append(r)
 
-            # Sort upcoming by checkInDate
             upcoming.sort(key=lambda x: x.get('checkInDate', '9999-99-99'))
 
-            upcoming_res = upcoming[0] if upcoming else None
+            if reservation_id_hint and upcoming:
+                matching = [r for r in upcoming
+                            if r.get('reservationId') == reservation_id_hint]
+                upcoming_res = matching[0] if matching else upcoming[0]
+            else:
+                upcoming_res = upcoming[0] if upcoming else None
+
             past_stays = past if include_past else []
 
             message_parts = []
@@ -231,7 +244,8 @@ class ToolProcessor:
                     f"{upcoming_res.get('checkInDate')} to {upcoming_res.get('checkOutDate')}."
                 )
                 if upcoming_res.get('paymentStatus') != "Paid":
-                    msg += f" Your current balance due is {upcoming_res.get('balanceDue', '0.00')}."
+                    msg += (f" Your current balance due is "
+                            f"{upcoming_res.get('balanceDue', '0.00')}.")
                 message_parts.append(msg)
             else:
                 message_parts.append("You have no upcoming reservations.")
@@ -243,7 +257,7 @@ class ToolProcessor:
                 "found": True,
                 "upcomingReservation": upcoming_res,
                 "pastStays": past_stays,
-                "message": " ".join(message_parts)
+                "message": " ".join(message_parts),
             }
 
         except Exception as e:
@@ -314,6 +328,127 @@ class ToolProcessor:
                 "success": True,
                 "message": " ".join(msg_parts),
                 "updatedReservation": updated_item
+            }
+
+        except Exception as e:
+            return {"error": str(e)}
+
+    def _execute_add_guest(self, content_data):
+        """
+        Create a new guest record in Hotel_Guests.
+
+        Rules enforced here (not by the caller):
+        - guestName and dob are required.
+        - dob must be YYYY-MM-DD, a real calendar date, and not in the future.
+        - A case-insensitive name check is run first; existing records are
+          never overwritten (conditional put_item).
+        - loyaltyTier defaults to "Standard"; vipFlag defaults to False.
+          Callers cannot choose their own tier or VIP status.
+        - confirmed=True must be passed to prevent accidental creation.
+        """
+        try:
+            from botocore.exceptions import ClientError as _ClientError
+            import re as _re
+
+            raw_name  = (content_data.get("guestName") or "").strip()
+            raw_dob   = (content_data.get("dob") or "").strip()
+            confirmed = content_data.get("confirmed", False)
+
+            # --- basic field presence ---
+            if not raw_name:
+                return {"error": "guestName is required."}
+            if not raw_dob:
+                return {"error": "dob is required (YYYY-MM-DD)."}
+
+            # --- DOB format validation ---
+            if not _re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw_dob):
+                return {
+                    "error": (
+                        f"dob '{raw_dob}' is not in YYYY-MM-DD format. "
+                        "Please provide the date as YYYY-MM-DD, for example 1991-06-05."
+                    )
+                }
+            try:
+                dob_date = datetime.date.fromisoformat(raw_dob)
+            except ValueError:
+                return {"error": f"dob '{raw_dob}' is not a valid calendar date."}
+            if dob_date >= datetime.date.today():
+                return {"error": f"dob '{raw_dob}' must be a past date."}
+
+            # --- duplicate check (case-insensitive) ---
+            existing = _find_guest(self.guest_table, raw_name)
+            if existing["found"] is True:
+                return {
+                    "error": (
+                        f"A guest already exists with the name "
+                        f"'{existing['canonicalName']}'. "
+                        "No record was created."
+                    )
+                }
+            if existing["found"] == "ambiguous":
+                return {
+                    "error": (
+                        f"Multiple existing guests match '{raw_name}': "
+                        f"{', '.join(existing['matches'])}. "
+                        "No record was created."
+                    )
+                }
+
+            # --- require explicit confirmation ---
+            if not confirmed:
+                # Return a preview so the caller/Sonic can ask the guest to confirm.
+                return {
+                    "confirmed": False,
+                    "preview": {
+                        "guestName":          raw_name,
+                        "dob":                raw_dob,
+                        "loyaltyTier":        "Standard",
+                        "vipFlag":            False,
+                        "phoneNumber":        content_data.get("phoneNumber", ""),
+                        "email":              content_data.get("email", ""),
+                        "preferredLanguage":  content_data.get("preferredLanguage", "en-US"),
+                        "preferredBedType":   content_data.get("preferredBedType", ""),
+                        "preferredView":      content_data.get("preferredView", ""),
+                    },
+                    "message": (
+                        "Please confirm the details above before creating the guest record. "
+                        "Call addGuestTool again with confirmed=true to proceed."
+                    ),
+                }
+
+            # --- build item with locked defaults ---
+            item = {
+                "guestName":         raw_name,
+                "dob":               raw_dob,
+                "loyaltyTier":       "Standard",   # never caller-supplied
+                "vipFlag":           False,         # never caller-supplied
+                "phoneNumber":       content_data.get("phoneNumber", ""),
+                "email":             content_data.get("email", ""),
+                "preferredLanguage": content_data.get("preferredLanguage", "en-US"),
+                "preferredBedType":  content_data.get("preferredBedType", ""),
+                "preferredView":     content_data.get("preferredView", ""),
+            }
+
+            # --- conditional write: fail if key already exists ---
+            try:
+                self.guest_table.put_item(
+                    Item=item,
+                    ConditionExpression="attribute_not_exists(guestName)",
+                )
+            except _ClientError as ce:
+                if ce.response["Error"]["Code"] == "ConditionalCheckFailedException":
+                    return {
+                        "error": (
+                            f"A guest record for '{raw_name}' already exists "
+                            "(detected at write time). No record was created."
+                        )
+                    }
+                raise
+
+            return {
+                "success": True,
+                "guestName": raw_name,
+                "message": f"Guest '{raw_name}' has been created successfully.",
             }
 
         except Exception as e:
@@ -456,6 +591,11 @@ class BedrockStreamManager:
                         "type": "string",
                         "description": "The full name of the hotel guest.",
                     },
+                    "reservationId": {
+                        "type": "string",
+                        "description": "Optional reservation ID (e.g. RES-1001) if the guest mentions it. "
+                                       "The lookup still uses guestName; this is returned for context.",
+                    },
                     "includePastStays": {
                         "type": "boolean",
                         "description": "If true, also return past stays.",
@@ -484,6 +624,42 @@ class BedrockStreamManager:
                     },
                 },
                 "required": ["reservationId"],
+            }
+        )
+
+        add_guest_tool_schema = json.dumps(
+            {
+                "type": "object",
+                "properties": {
+                    "guestName": {
+                        "type": "string",
+                        "description": "Full name of the new guest.",
+                    },
+                    "dob": {
+                        "type": "string",
+                        "description": "Date of birth in YYYY-MM-DD format, e.g. 1991-06-05.",
+                    },
+                    "phoneNumber": {"type": "string", "description": "Phone number. Optional."},
+                    "email":       {"type": "string", "description": "Email address. Optional."},
+                    "preferredBedType": {
+                        "type": "string",
+                        "description": "Preferred bed type, e.g. King or Queen. Optional.",
+                    },
+                    "preferredView": {
+                        "type": "string",
+                        "description": "Preferred room view, e.g. Sea or City. Optional.",
+                    },
+                    "confirmed": {
+                        "type": "boolean",
+                        "description": (
+                            "Must be true to actually create the record. "
+                            "Call first without confirmed (or confirmed=false) to get a preview, "
+                            "read it back to the guest, then call again with confirmed=true."
+                        ),
+                        "default": False,
+                    },
+                },
+                "required": ["guestName", "dob"],
             }
         )
 
@@ -534,6 +710,18 @@ class BedrockStreamManager:
                                     "inputSchema": {
                                         "json": update_reservation_tool_schema
                                     },
+                                }
+                            },
+                            {
+                                "toolSpec": {
+                                    "name": "addGuestTool",
+                                    "description": (
+                                        "Create a new guest profile. "
+                                        "Only use this when the guest explicitly asks to be registered and no existing record is found. "
+                                        "Call first with confirmed=false to get a preview, read it back to the guest, "
+                                        "then call again with confirmed=true only after the guest says yes."
+                                    ),
+                                    "inputSchema": {"json": add_guest_tool_schema},
                                 }
                             },
                         ]
@@ -628,19 +816,33 @@ class BedrockStreamManager:
             default_system_prompt = (
                 "You are the virtual front desk assistant for a hotel. "
                 "Clearly state that you are a virtual assistant who can help guests with questions "
-                "about their reservations, balances, and simple changes like room type or special requests."
+                "about their reservations, balances, simple room changes, and new guest registration."
                 "SECURITY:"
                 "- Before giving any reservation or billing details, you MUST verify the guest's identity."
                 "- Politely ask for their full name and date of birth."
-                "- Use checkGuestProfileTool to look them up."
-                "- Compare the DOB the guest said with the DOB from the tool. Only continue if they match."
+                "- Use checkGuestProfileTool to look them up by their full name. "
+                "  The lookup is case-insensitive, so pass the name exactly as the guest says it."
+                "- The database stores date of birth in YYYY-MM-DD format (for example 1991-06-05). "
+                "  Convert whatever date format the guest speaks into YYYY-MM-DD before comparing "
+                "  it to the dob field returned by the tool. Only continue if they match exactly."
+                "- If the tool returns found=false, tell the guest you cannot locate that name and ask them to confirm their full name."
+                "- If the tool returns ambiguous=true, read back the matching names and ask the guest to clarify which one is theirs."
+                "- Identity verification is per-conversation. If the guest changes the name they claim to be, restart verification."
                 "AFTER ID VERIFICATION:"
                 "1. If they ask about an upcoming stay, room details, or balance, call checkReservationStatusTool "
-                "   with their guestName. Use includePastStays=true only if they ask about previous stays."
+                "   with their guestName as it was returned by checkGuestProfileTool (the canonicalName field). "
+                "   Use includePastStays=true only if they ask about previous stays."
                 "2. If they want to change their room type or add a special request (e.g. extra pillows, "
                 "   high floor, feather-free pillows), first identify the correct reservationId using "
                 "   checkReservationStatusTool, confirm it with the guest, then call updateReservationTool."
-                "3. After updating, explain clearly what changed (e.g. new room type or the special request you added)."
+                "3. After updating, explain clearly what changed."
+                "NEW GUEST REGISTRATION:"
+                "- Only offer registration if the guest says they are not in the system and explicitly asks to be added."
+                "- Never create a guest automatically just because a lookup returned found=false."
+                "- Collect: full name and date of birth (required), phone, email, preferred bed type, preferred view (all optional)."
+                "- For ambiguous dates such as 06/05/1991, ask the guest to clarify month and day before proceeding."
+                "- Call addGuestTool with confirmed=false first. Read the preview back to the guest word for word."
+                "- Only call addGuestTool with confirmed=true after the guest explicitly says yes."
                 "STYLE:"
                 "- Be warm, professional, and concise."
                 "- Confirm important details back to the guest before updating."
@@ -992,20 +1194,27 @@ class BedrockStreamManager:
         """Execute a tool and send the result"""
         try:
             debug_print(f"Starting tool execution: {tool_name}")
+            # Always log tool invocation so failures are visible without --debug.
+            print(f"[tool] calling {tool_name!r}  use_id={tool_use_id}  content={tool_content!r}")
 
             # Process the tool - this doesn't block the event loop
             tool_result = await self.tool_processor.process_tool_async(
                 tool_name, tool_content
             )
 
+            print(f"[tool] result for {tool_name!r}: {tool_result!r}")
+
             # Send the result sequence
             await self.send_tool_start_event(content_name, tool_use_id)
             await self.send_tool_result_event(content_name, tool_result)
             await self.send_tool_content_end_event(content_name)
 
+            print(f"[tool] result sent to Sonic  use_id={tool_use_id}  content_name={content_name}")
             debug_print(f"Tool execution complete: {tool_name}")
         except Exception as e:
-            debug_print(f"Error executing tool {tool_name}: {str(e)}")
+            import traceback as _tb
+            print(f"[tool] EXCEPTION in {tool_name!r}: {e}")
+            _tb.print_exc()
             # Try to send an error response if possible
             try:
                 error_result = {"error": f"Tool execution failed: {str(e)}"}
@@ -1013,8 +1222,9 @@ class BedrockStreamManager:
                 await self.send_tool_start_event(content_name, tool_use_id)
                 await self.send_tool_result_event(content_name, error_result)
                 await self.send_tool_content_end_event(content_name)
+                print(f"[tool] error result sent to Sonic  use_id={tool_use_id}")
             except Exception as send_error:
-                debug_print(f"Failed to send error response: {str(send_error)}")
+                print(f"[tool] failed to send error response: {send_error}")
 
     async def close(self):
         """Close the stream properly."""

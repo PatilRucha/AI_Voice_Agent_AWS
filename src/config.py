@@ -8,8 +8,11 @@ from pathlib import Path
 @dataclass(frozen=True)
 class AgentConfig:
     provider: str = "aws-bedrock"
-    model_id: str = "amazon.nova-sonic-v1:0"
+    model_id: str = "amazon.nova-2-sonic-v1:0"
+    # Bedrock inference region — must have Nova 2 Sonic model access.
     region: str = "us-east-1"
+    # DynamoDB region — governed by the org SCP; defaults to us-east-2.
+    dynamodb_region: str = "us-east-2"
     system_prompt_name: str = "hotel_front_desk"
     system_prompt_version: str = "2026-10-07"
     temperature: float = 0.7
@@ -29,7 +32,8 @@ class AgentConfig:
         return cls(
             provider=os.getenv("AI_PROVIDER", cls.provider),
             model_id=os.getenv("BEDROCK_MODEL_ID", cls.model_id),
-            region=os.getenv("AWS_REGION", os.getenv("AWS_DEFAULT_REGION", cls.region)),
+            region=os.getenv("BEDROCK_REGION", os.getenv("AWS_REGION", os.getenv("AWS_DEFAULT_REGION", cls.region))),
+            dynamodb_region=os.getenv("DYNAMODB_REGION", cls.dynamodb_region),
             system_prompt_name=os.getenv("SYSTEM_PROMPT_NAME", cls.system_prompt_name),
             system_prompt_version=os.getenv(
                 "SYSTEM_PROMPT_VERSION", cls.system_prompt_version
@@ -67,6 +71,10 @@ def aws_credentials_configured() -> bool:
     return bool(
         os.getenv("AWS_ACCESS_KEY_ID")
         and os.getenv("AWS_SECRET_ACCESS_KEY")
-        and (os.getenv("AWS_REGION") or os.getenv("AWS_DEFAULT_REGION"))
+        and (
+            os.getenv("BEDROCK_REGION")
+            or os.getenv("AWS_REGION")
+            or os.getenv("AWS_DEFAULT_REGION")
+        )
     )
 
