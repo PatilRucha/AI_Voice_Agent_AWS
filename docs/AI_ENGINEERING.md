@@ -55,7 +55,7 @@ Supported tools:
 Defaults live in `src/config.py`:
 
 - Provider: `aws-bedrock`
-- Model: `amazon.nova-sonic-v1:0`
+- Model: `amazon.nova-2-sonic-v1:0`
 - Region: `us-east-1`
 - Temperature: `0.7`
 - Top P: `0.9`
